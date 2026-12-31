@@ -10,6 +10,7 @@
 #include <utility>
 
 #if defined(CC1101_CHAT_ENABLE_LINUX_RADIO) && CC1101_CHAT_ENABLE_LINUX_RADIO && defined(__linux__)
+#include "hal/cardputerq_gpio_mux.hpp"
 #include "radio/driver/gpio_line.h"
 
 #include <spdlog/spdlog.h>
@@ -151,6 +152,8 @@ std::string pinctrlStateDescription(const PinctrlState& state)
 
 struct CardputerZeroCc1101Power::Impl {
 #if defined(CC1101_CHAT_ENABLE_LINUX_RADIO) && CC1101_CHAT_ENABLE_LINUX_RADIO && defined(__linux__)
+    board::Board board = board::Board::CARDPUTER_ZERO;
+
     GpioLine gpio26{"/dev/gpiochip0", 26};
     GpioLine legacy_ext5v{"/dev/gpiochip1", 12};
     bool gpio26_requested         = false;
@@ -160,6 +163,15 @@ struct CardputerZeroCc1101Power::Impl {
     std::array<PinctrlState, kCapGpios.size()> previous_pinctrl_states{};
     std::array<bool, kCapGpios.size()> pinctrl_restore_pending{};
     bool pinctrl_restore_needed = false;
+
+    // CardputerQ: the top HAT reaches the Cap through the M5IO-HUB.
+    GpioLine q_power_en{"/dev/gpiochip2", 0};
+    GpioLine q_nfc_cs{"/dev/gpiochip2", 2};
+    bool q_power_en_requested = false;
+    bool q_nfc_cs_requested   = false;
+    int q_previous_ext5v_brightness = 0;
+    bool q_ext5v_restore_needed     = false;
+    hal::CardputerQMux q_mux;
 #endif
     bool enabled = false;
 };
@@ -173,12 +185,20 @@ CardputerZeroCc1101Power::~CardputerZeroCc1101Power()
     disable(true);
 }
 
+void CardputerZeroCc1101Power::setBoard(board::Board board) noexcept
+{
+    _impl->board = board;
+}
+
 bool CardputerZeroCc1101Power::enable(std::string& error, const std::atomic_bool* cancel)
 {
 #if defined(CC1101_CHAT_ENABLE_LINUX_RADIO) && CC1101_CHAT_ENABLE_LINUX_RADIO && defined(__linux__)
     if (_impl->enabled) {
         error.clear();
         return true;
+    }
+    if (_impl->board == board::Board::CARDPUTER_Q) {
+        return enable_cardputerq(error, cancel);
     }
 
     if (_impl->pinctrl_restore_needed || _impl->ext5v_control != Ext5vControl::None || _impl->gpio26_requested) {
@@ -292,6 +312,11 @@ bool CardputerZeroCc1101Power::enable(std::string& error, const std::atomic_bool
 void CardputerZeroCc1101Power::disable(bool preserve_spi_power) noexcept
 {
 #if defined(CC1101_CHAT_ENABLE_LINUX_RADIO) && CC1101_CHAT_ENABLE_LINUX_RADIO && defined(__linux__)
+    if (_impl->board == board::Board::CARDPUTER_Q) {
+        disable_cardputerq(preserve_spi_power);
+        _impl->enabled = false;
+        return;
+    }
     if (_impl->gpio26_requested && !preserve_spi_power) {
         try {
             _impl->gpio26.setValue(false);
@@ -380,6 +405,144 @@ void CardputerZeroCc1101Power::disable(bool preserve_spi_power) noexcept
 bool CardputerZeroCc1101Power::enabled() const noexcept
 {
     return _impl->enabled;
+}
+
+bool CardputerZeroCc1101Power::enable_cardputerq(std::string& error, const std::atomic_bool* cancel)
+{
+#if defined(CC1101_CHAT_ENABLE_LINUX_RADIO) && CC1101_CHAT_ENABLE_LINUX_RADIO && defined(__linux__)
+    (void)cancel;
+    if (_impl->enabled) {
+        error.clear();
+        return true;
+    }
+    if (_impl->q_power_en_requested || _impl->q_nfc_cs_requested || _impl->q_ext5v_restore_needed ||
+        _impl->q_mux.gpio_owned()) {
+        spdlog::warn("CC1101 power: retrying incomplete CardputerQ cleanup before initialization");
+        disable_cardputerq(true);
+        if (_impl->q_power_en_requested || _impl->q_nfc_cs_requested || _impl->q_ext5v_restore_needed ||
+            _impl->q_mux.gpio_owned()) {
+            error = "previous CardputerQ CC1101 hardware state could not be cleaned up";
+            return false;
+        }
+    }
+
+    error.clear();
+    logLedClassInterface(kExt5vLedName);
+    try {
+        if (!ledClassAvailable(kExt5vLedName)) {
+            error = "CardputerQ HAT_EN LED class '" + std::string(kExt5vLedName) + "' is unavailable";
+            return false;
+        }
+
+        const std::string brightness_path = ledAttributePath(kExt5vLedName, "brightness");
+        _impl->q_previous_ext5v_brightness = readLedAttribute(kExt5vLedName, "brightness");
+        if (_impl->q_previous_ext5v_brightness <= 0) {
+            spdlog::debug("CC1101 power: enabling CardputerQ HAT_EN through {}", brightness_path);
+            _impl->q_ext5v_restore_needed = true;
+            try {
+                writeLedValue(kExt5vLedName, true);
+            } catch (const std::system_error& exception) {
+                if (exception.code() == std::make_error_code(std::errc::permission_denied)) {
+                    throw std::runtime_error(
+                        "CardputerQ HAT_EN brightness is read-only for this user; the packaged app runs it as root");
+                }
+                throw;
+            }
+        } else {
+            spdlog::info("CC1101 power: CardputerQ HAT_EN was already enabled; leaving system-owned state unchanged");
+        }
+
+        try {
+            const int brightness = readLedAttribute(kExt5vLedName, "brightness");
+            if (brightness > 0) {
+                spdlog::info("CC1101 power: CardputerQ HAT_EN enabled through LED class (brightness={})", brightness);
+            } else {
+                spdlog::warn(
+                    "CC1101 power: CardputerQ HAT_EN write succeeded but LED class still reports brightness=0; "
+                    "continuing to the CC1101 hardware probe");
+            }
+        } catch (const std::exception& exception) {
+            spdlog::warn("CC1101 power: CardputerQ HAT_EN readback failed: {}", exception.what());
+        }
+
+        spdlog::debug(
+            "CC1101 power: CardputerQ requesting gpiochip2 line 0 (POWER_EN) and line 2 (NFC_CS) high");
+        _impl->q_power_en_requested = true;
+        _impl->q_power_en.setValue(true);
+        _impl->q_nfc_cs_requested = true;
+        _impl->q_nfc_cs.setValue(true);
+
+        std::string mux_error;
+        if (!_impl->q_mux.switch_to_gpio({17U, 18U}, mux_error)) {
+            throw std::runtime_error("CardputerQ UART1 GPIO mux failed: " + mux_error);
+        }
+
+        _impl->enabled = true;
+        spdlog::info(
+            "CC1101 power: CardputerQ controls configured (HAT_EN=ext_5v_out on, POWER_EN=gpiochip2:0 high, "
+            "NFC_CS=gpiochip2:2 high, UART1 lines 17/18 switched to GPIO)");
+        return true;
+    } catch (const std::exception& exception) {
+        error = exception.what();
+        disable_cardputerq(true);
+        return false;
+    } catch (...) {
+        error = "unknown CardputerQ CC1101 power error";
+        disable_cardputerq(true);
+        return false;
+    }
+#else
+    (void)cancel;
+    error = "CardputerQ CC1101 power control is unavailable in this build";
+    return false;
+#endif
+}
+
+void CardputerZeroCc1101Power::disable_cardputerq(bool preserve_spi_power) noexcept
+{
+#if defined(CC1101_CHAT_ENABLE_LINUX_RADIO) && CC1101_CHAT_ENABLE_LINUX_RADIO && defined(__linux__)
+    if (_impl->q_power_en_requested && !preserve_spi_power) {
+        try {
+            _impl->q_power_en.setValue(false);
+        } catch (const std::exception& exception) {
+            spdlog::warn("CC1101 power: failed to drive CardputerQ POWER_EN low before release: {}", exception.what());
+        } catch (...) {
+            spdlog::warn("CC1101 power: failed to drive CardputerQ POWER_EN low before release: unknown error");
+        }
+    }
+    _impl->q_power_en.unexportLine();
+    _impl->q_power_en_requested = false;
+    _impl->q_nfc_cs.unexportLine();
+    _impl->q_nfc_cs_requested = false;
+
+    if (_impl->q_ext5v_restore_needed) {
+        if (preserve_spi_power) {
+            spdlog::info("CC1101 power: retaining CardputerQ HAT_EN (ext_5v_out) for the shared HAT supply");
+            _impl->q_ext5v_restore_needed = false;
+        } else {
+            try {
+                writeLedValue(kExt5vLedName, _impl->q_previous_ext5v_brightness != 0);
+                spdlog::info("CC1101 power: restored CardputerQ HAT_EN brightness to {}",
+                             _impl->q_previous_ext5v_brightness);
+                _impl->q_ext5v_restore_needed = false;
+            } catch (const std::exception& exception) {
+                spdlog::warn("CC1101 power: failed to restore CardputerQ HAT_EN brightness: {}", exception.what());
+            }
+        }
+    }
+
+    if (_impl->q_mux.gpio_owned()) {
+        std::string mux_error;
+        if (_impl->q_mux.restore_native(mux_error)) {
+            spdlog::info("CC1101 power: restored CardputerQ UART1 lines 17/18 to native mode");
+        } else {
+            spdlog::warn("CC1101 power: failed to restore CardputerQ UART1 lines 17/18: {}", mux_error);
+        }
+    }
+#else
+    (void)preserve_spi_power;
+#endif
+    _impl->enabled = false;
 }
 
 bool CardputerZeroCc1101Power::runPinctrl(const std::vector<std::string>& arguments, std::string& error,
