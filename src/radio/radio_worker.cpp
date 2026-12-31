@@ -480,8 +480,9 @@ void RadioWorker::acknowledge(uint32_t token, const CancellationToken& cancellat
     cancellableSleep(kAcknowledgementTurnaround, cancellation);
     _backend->stopReceive();
     const auto acknowledgement = protocol::encodeAcknowledgement(token);
-    spdlog::debug("CC1101 radio: transmitting acknowledgement token=0x{:06X}", token);
+    spdlog::info("CC1101 radio: transmitting acknowledgement token=0x{:06X}", token);
     _backend->transmit(acknowledgement, cancellation);
+    spdlog::info("CC1101 radio: acknowledgement transmission finished token=0x{:06X}", token);
     _backend->startReceive(cancellation);
 }
 

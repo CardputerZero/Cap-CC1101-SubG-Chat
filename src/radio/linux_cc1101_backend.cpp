@@ -4,8 +4,10 @@
 
 #if defined(CC1101_CHAT_ENABLE_LINUX_RADIO) && CC1101_CHAT_ENABLE_LINUX_RADIO && defined(__linux__)
 
+#include "board/board_profile.hpp"
 #include "hal/cardputerzero_cc1101_power.hpp"
 #include "radio/driver/cc1101.h"
+#include "radio/driver/gpio_line.h"
 #include "radio/driver/spi_device.h"
 
 #include <spdlog/spdlog.h>
@@ -51,11 +53,26 @@ public:
         cancellableSleep(std::chrono::milliseconds(500), cancellation);
         cancellation.throwIfCancellationRequested();
 
+        const board::Profile bsp = board::detect_profile();
+        spdlog::info(
+            "CC1101 backend: board={} SPI={} GPIO chip={} (GDO0=line {}, RF_SW0=line {}, POWER_EN=line {}, NFC_CS=line {})",
+            bsp.name, bsp.spi_device, bsp.gpio_chip, bsp.gdo0_gpio, bsp.rf_sw0_gpio, bsp.power_en_gpio,
+            bsp.nfc_cs_gpio);
+        GpioLine::setDefaultChip(bsp.gpio_chip);
+        _power.setBoard(bsp.board);
+
         std::string_view stage = "startup";
         try {
             cancellableSleep(std::chrono::milliseconds(500), cancellation);
             stage = "Cap power enable";
-            spdlog::info("CC1101 backend: enabling Cap power (pinctrl G14/G15/G26, GPIO26 and ext_5v_out LED class)");
+            if (bsp.board == board::Board::CARDPUTER_Q) {
+                spdlog::info(
+                    "CC1101 backend: enabling Cap power (CardputerQ HAT_EN ext_5v_out, POWER_EN gpiochip2:0, "
+                    "NFC_CS gpiochip2:2, UART1 lines 17/18 -> GPIO)");
+            } else {
+                spdlog::info(
+                    "CC1101 backend: enabling Cap power (pinctrl G14/G15/G26, GPIO26 and ext_5v_out LED class)");
+            }
             std::string power_error;
             if (!_power.enable(power_error, cancellation.nativeFlag())) {
                 cancellation.throwIfCancellationRequested();
@@ -70,19 +87,20 @@ public:
             cancellableSleep(kPowerSettle, cancellation);
 
             stage = "SPI open";
-            spdlog::info("CC1101 backend: opening SPI /dev/spidev0.1 (mode=0, speed=500000 Hz, bits=8, kernel CS=yes)");
+            spdlog::info("CC1101 backend: opening SPI {} (mode=0, speed=500000 Hz, bits=8, kernel CS=yes)",
+                         bsp.spi_device);
             _spi = std::make_unique<SpiDevice>();
-            _spi->openDevice("/dev/spidev0.1", 500000, 0, 8, false);
+            _spi->openDevice(bsp.spi_device, 500000, 0, 8, false);
 
             stage = "GPIO setup and CC1101 probe/configuration";
             BoardPins pins;
             pins.cs_gpio     = -1;
-            pins.gdo0_gpio   = 15;
-            pins.rf_sw0_gpio = 14;
+            pins.gdo0_gpio   = bsp.gdo0_gpio;
+            pins.rf_sw0_gpio = bsp.rf_sw0_gpio;
             pins.reset_gpio  = -1;
             spdlog::info(
-                "CC1101 backend: GPIO topology (chip=/dev/gpiochip0, CS=kernel, GDO0=line 15, RF_SW0=line 14, "
-                "reset=software SRES)");
+                "CC1101 backend: GPIO topology (chip={}, CS=kernel, GDO0=line {}, RF_SW0=line {}, reset=software SRES)",
+                bsp.gpio_chip, pins.gdo0_gpio, pins.rf_sw0_gpio);
 
             _radio = std::make_unique<CC1101Radio>(*_spi, pins);
             RadioConfig config;
@@ -100,7 +118,7 @@ public:
             _radio->begin(config, cancellation.nativeFlag());
 
             stage                  = "chip information readback";
-            _info.backend_name     = "CC1101 /dev/spidev0.1";
+            _info.backend_name     = std::string("CC1101 ") + bsp.spi_device;
             _info.mock             = false;
             _info.chip_version     = _radio->chipVersion();
             _info.frequency_mhz    = config.freq_mhz;

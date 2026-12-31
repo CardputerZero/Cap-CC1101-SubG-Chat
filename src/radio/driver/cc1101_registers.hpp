@@ -11,7 +11,11 @@ namespace cc1101_driver {
 inline constexpr uint8_t kMcsm1RxOffMask     = 0x0C;
 inline constexpr uint8_t kMcsm1TxOffMask     = 0x03;
 inline constexpr uint8_t kMcsm1RxOffStayRx   = 0x0C;
-inline constexpr uint8_t kMcsm1TxOffStayIdle = 0x00;
+// The chat protocol expects the peer to answer an ACK 240 ms after the
+// packet; keeping TXOFF_MODE=RX lets the receiver catch that ACK without a
+// second explicit RX transition (the CardputerQ M5IO-HUB bridge makes
+// MARCSTATE polling slow, and waiting for IDLE lets the tail be truncated).
+inline constexpr uint8_t kMcsm1TxOffStayRx = 0x03;
 
 inline constexpr uint8_t kRxBytesOverflow  = 0x80;
 inline constexpr uint8_t kRxBytesCountMask = 0x7F;
@@ -54,7 +58,7 @@ constexpr uint8_t preambleQualityBits(uint8_t preamble_bits) noexcept
 constexpr uint8_t persistentReceiveMcsm1(uint8_t current) noexcept
 {
     constexpr uint8_t mode_mask = kMcsm1RxOffMask | kMcsm1TxOffMask;
-    return static_cast<uint8_t>((current & static_cast<uint8_t>(~mode_mask)) | kMcsm1RxOffStayRx | kMcsm1TxOffStayIdle);
+    return static_cast<uint8_t>((current & static_cast<uint8_t>(~mode_mask)) | kMcsm1RxOffStayRx | kMcsm1TxOffStayRx);
 }
 
 constexpr bool rxFifoOverflowed(uint8_t rx_bytes) noexcept

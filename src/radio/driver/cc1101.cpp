@@ -600,17 +600,45 @@ bool CC1101Radio::receive(RxPacket& packet, int timeout_ms, const std::atomic_bo
     while (true) {
         throwIfCancelled(cancel);
         bool ready  = false;
-        int wait_ms = timeout_ms;
-        if (timeout_ms >= 0) {
-            int elapsed = static_cast<int>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
-                    .count());
-            wait_ms = timeout_ms - elapsed;
-            if (wait_ms <= 0) return false;
-        }
 
         while (true) {
             throwIfCancelled(cancel);
+            const int elapsed = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+                    .count());
+            if (timeout_ms >= 0 && elapsed >= timeout_ms) break;
+
+            // GDO0 is configured as "RX FIFO full or packet end". Waiting on its
+            // rising edge keeps the M5IO-HUB SPI bridge quiet while idle; polling
+            // RXBYTES every 5 ms overwhelmed the bridge and reset the MCU.
+            if (gdo0_.valid() && !gdo0_wait_failed_) {
+                const int slice = timeout_ms >= 0 ? std::min(timeout_ms - elapsed, 50) : 50;
+                if (slice <= 0) break;
+                bool edge = false;
+                try {
+                    edge = gdo0_.waitForEdge(slice);
+                } catch (const std::exception& exception) {
+                    gdo0_wait_failed_ = true;
+                    spdlog::warn("CC1101 driver: GDO0 edge wait failed ({}); falling back to RXBYTES polling",
+                                 exception.what());
+                }
+                if (!gdo0_wait_failed_) {
+                    if (edge) {
+                        gdo0_idle_polls_ = 0;
+                    } else if (++gdo0_idle_polls_ < 20) {
+                        // No edge yet: do not touch SPI, just re-check the deadline.
+                        continue;
+                    } else {
+                        // Safety net for a missed GDO0 edge (about once per second).
+                        gdo0_idle_polls_ = 0;
+                    }
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+
             const uint8_t rx_bytes = readRegRaw(REG_RXBYTES);
             if (cc1101_driver::rxFifoOverflowed(rx_bytes)) {
                 spdlog::warn("CC1101 driver: RX FIFO overflow detected; resetting RX");
@@ -621,12 +649,6 @@ bool CC1101Radio::receive(RxPacket& packet, int timeout_ms, const std::atomic_bo
                 ready = true;
                 break;
             }
-            if (wait_ms >= 0 &&
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
-                        .count() > timeout_ms) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         if (!ready) return false;
 
@@ -756,9 +778,13 @@ void CC1101Radio::transmit(const uint8_t* data, size_t len, int timeout_ms, cons
         if (len > FIFO_SIZE - 1) {
             throw std::runtime_error("relaxed TX path supports payloads up to 63 bytes");
         }
-        uint8_t plen = static_cast<uint8_t>(len);
-        writeRegRaw(REG_FIFO, plen);
-        if (len > 0) writeBurst(REG_FIFO, data, len);
+        // Put the length byte and payload into the FIFO in one burst. On the
+        // CardputerQ M5IO-HUB SPI bridge a separate single-byte FIFO write
+        // before the burst is not reliably accepted.
+        std::vector<uint8_t> block(len + 1, 0);
+        block[0] = static_cast<uint8_t>(len);
+        if (len > 0) std::copy(data, data + len, block.begin() + 1);
+        writeBurst(REG_FIFO, block.data(), block.size());
         selectAntenna();
         command(CMD_TX);
         sleepForPacket(len, 150, cancel);
@@ -768,21 +794,22 @@ void CC1101Radio::transmit(const uint8_t* data, size_t len, int timeout_ms, cons
         return;
     }
 
-    command(CMD_FSTXON);
-    auto start_us = std::chrono::steady_clock::now();
-    while (getRegBits(REG_MARCSTATE, 4, 0) != 0x12) {
-        throwIfCancelled(cancel);
-        if (std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start_us).count() >
-            1600) {
-            standby();
-            throw std::runtime_error("TX oscillator ready timeout");
-        }
-    }
-    if (len <= FIFO_SIZE) setRegBits(REG_IOCFG2, GDOX_SYNC_WORD_SENT_OR_PKT_RECEIVED, 5, 0);
     uint8_t plen = static_cast<uint8_t>(len);
-    writeRegRaw(REG_FIFO, plen);
-    size_t initial = std::min(len, FIFO_SIZE - 1);
-    if (initial > 0) writeBurst(REG_FIFO, data, initial);
+    // Length byte and first payload chunk in a single burst write.
+    const size_t initial = std::min(len, FIFO_SIZE - 1);
+    std::vector<uint8_t> block(initial + 1, 0);
+    block[0] = plen;
+    if (initial > 0) std::copy(data, data + initial, block.begin() + 1);
+    writeBurst(REG_FIFO, block.data(), block.size());
+    // The CardputerQ M5IO-HUB bridge only accepted the FIFO write when it was
+    // done from IDLE (not FSTXON), matching the verified ADV firmware path.
+    const uint8_t loaded = static_cast<uint8_t>(getRegBits(REG_TXBYTES, 6, 0));
+    if (loaded != static_cast<uint8_t>(initial + 1)) {
+        spdlog::warn("CC1101 driver: TX FIFO loaded {} of {} byte(s)", static_cast<unsigned>(loaded),
+                     static_cast<unsigned>(initial + 1));
+    } else {
+        spdlog::debug("CC1101 driver: TX FIFO loaded {} byte(s)", static_cast<unsigned>(loaded));
+    }
     size_t sent = initial;
     selectAntenna();
     command(CMD_TX);
@@ -804,9 +831,37 @@ void CC1101Radio::transmit(const uint8_t* data, size_t len, int timeout_ms, cons
         }
     }
 
-    // Match the verified ADV firmware behavior: wait for the packet's on-air
-    // time instead of depending on MARCSTATE, which is flaky on this Linux SPI path.
-    sleepForPacket(len, 150, cancel);
+    // With TXOFF_MODE=RX the radio enters RX (0x0D) only after the complete
+    // packet (including CRC) has left the modulator. Wait for that instead of
+    // sleeping a fixed margin; IDLE can be reached before the last bits are
+    // on air and must not be used as a TX-complete indication.
+    const int on_air_ms = static_cast<int>(((len + 7) * 8) / cfg_.bit_rate_kbps);
+    const int budget_ms = on_air_ms + 100;
+    const auto tx_started = std::chrono::steady_clock::now();
+    uint8_t final_state = 0;
+    bool reached_rx     = false;
+    for (;;) {
+        throwIfCancelled(cancel);
+        const uint8_t state = static_cast<uint8_t>(getRegBits(REG_MARCSTATE, 4, 0));
+        final_state = state;
+        if (state == 0x0D) {
+            reached_rx = true;
+            break;
+        }
+        const int elapsed = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tx_started)
+                .count());
+        if (elapsed >= budget_ms) {
+            spdlog::warn("CC1101 driver: TX completion wait reached {} ms (MARCSTATE=0x{:02X})", budget_ms,
+                         static_cast<unsigned>(state));
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const int tx_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tx_started).count());
+    spdlog::info("CC1101 driver: TX len={} complete in {} ms (reached_rx={}, MARCSTATE=0x{:02X})", len, tx_ms,
+                 reached_rx, static_cast<unsigned>(final_state));
     standby();
     flushTx();
     selectAntenna();

@@ -185,6 +185,7 @@ else()
     )
     list(APPEND CC1101_CHAT_HAL_CPP
         "${CC1101_CHAT_SRC_DIR}/hal/cardputerzero_cc1101_power.cpp"
+        "${CC1101_CHAT_SRC_DIR}/hal/cardputerq_gpio_mux.cpp"
         "${CC1101_CHAT_SRC_DIR}/hal/pinctrl_state.cpp"
     )
 endif()
@@ -283,6 +284,13 @@ if(BUILD_TESTING)
         target_compile_options(cc1101_chat_register_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME cc1101_chat_registers COMMAND cc1101_chat_register_tests)
+
+    add_executable(cc1101_chat_board_profile_tests tests/board_profile_test.cpp)
+    target_include_directories(cc1101_chat_board_profile_tests PRIVATE "${CC1101_CHAT_SRC_DIR}")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(cc1101_chat_board_profile_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME cc1101_chat_board_profile COMMAND cc1101_chat_board_profile_tests)
 
     add_executable(cc1101_chat_pinctrl_state_tests
         tests/pinctrl_state_test.cpp
